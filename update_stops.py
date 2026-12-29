@@ -1,7 +1,7 @@
 """重新產生站牌資料（站牌、站間道路距離與沿路座標）。站牌有異動時執行：
 
     python3 update_stops.py 925    → stops.js
-    python3 update_stops.py 99     → routes/99/stops.js
+    python3 update_stops.py 99     → routes/99/stops.js（813、805、藍18 同樣做法）
 """
 import gzip
 import json
@@ -14,6 +14,9 @@ BASE_URL = "https://tcgbusfs.blob.core.windows.net/ntpcbus/"
 ROUTES = {
     "925": ("0", "厚德派出所", "stops.js"),  # 林口往蘆洲
     "99": ("1", "臺北醫院", "routes/99/stops.js"),  # 板橋往新莊
+    "813": ("1", "臺北醫院", "routes/813/stops.js"),  # 中和往五股
+    "805": ("0", "臺北醫院(復興路)", "routes/805/stops.js"),  # 土城往五股，這個方向沒停思源路的臺北醫院
+    "藍18": ("0", "臺北醫院", "routes/BL18/stops.js"),  # 中和往新莊
 }
 ROUTE_NAME = sys.argv[1] if len(sys.argv) > 1 else "925"
 GO_BACK, TARGET_STOP, OUTPUT = ROUTES[ROUTE_NAME]
