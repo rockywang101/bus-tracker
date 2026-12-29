@@ -7,6 +7,8 @@ const STOPPED_SECONDS = 60
 const STALE_SECONDS = 90
 const PARKED_MS = 10 * 60 * 1000 // 沒動、也這麼久沒有進離站，就當作在休息或還沒發車
 const LONG_LEG_METERS = 3000 // 國道段本來就很久沒有站，不能這樣判斷
+const OWN_SPEED_SECONDS = 60 // 上路滿一分鐘、開了 300 公尺，才算得出自己的平均時速
+const OWN_SPEED_METERS = 300
 const CELL_METERS = 500 // 把路線切成一格一格，各自算車速
 const TRAFFIC_WINDOW_MS = 10 * 60 * 1000 // 只看最近 10 分鐘開過的車
 const USUAL_WEIGHT_SECONDS = 120 // 平常車速算作幾秒的紀錄；車越多，即時車速的份量就越重
@@ -220,6 +222,20 @@ function busMeters(position, lastStop, atStop) {
   return Math.min(next.meters, Math.max(lastStop.meters, meters))
 }
 
+// 長路段（國道）中間沒有站，用這台車離開上一站後自己的平均時速最準；剛上路或不在長路段就回傳 null，照舊看路況
+function ownSpeed(lastStop, meters, seconds) {
+  const covered = meters - lastStop.meters
+  if (lastStop.metersToNext < LONG_LEG_METERS || seconds < OWN_SPEED_SECONDS || covered < OWN_SPEED_METERS) return null
+  return Math.min(MAX_SPEED, covered / seconds)
+}
+
+function secondsToTarget(meters, lastStop, own, speeds) {
+  if (own === null) return secondsBetween(meters, target.meters, speeds)
+  const next = route.stops[route.stops.indexOf(lastStop) + 1]
+  const legEnd = Math.min(next.meters, target.meters)
+  return Math.max(0, legEnd - meters) / own + secondsBetween(legEnd, target.meters, speeds)
+}
+
 function recallEvent(busId, event) {
   if (event && stopById.has(String(event.StopID))) {
     rememberedEvents.set(busId, event)
@@ -238,6 +254,7 @@ function describe(bus, latestEvent, speeds) {
   const meters = busMeters(position, lastStop, atStop)
   const age = (Date.now() - reportedAt) / 1000
   const stopped = stoppedSeconds(bus.BusID, position, reportedAt)
+  const own = event && !atStop ? ownSpeed(lastStop, meters, (reportedAt - parseTime(event.DataTime)) / 1000) : null
   const noStopEventMs = event ? reportedAt - parseTime(event.DataTime) : Infinity // 官方約 10 分鐘後就刪掉紀錄
   return {
     id: bus.BusID,
@@ -245,7 +262,8 @@ function describe(bus, latestEvent, speeds) {
     speed: Number(bus.Speed),
     lastStop,
     guessed: !event,
-    arrivalSeconds: Math.max(0, secondsBetween(meters, target.meters, speeds) - age),
+    ownSpeed: own,
+    arrivalSeconds: Math.max(0, secondsToTarget(meters, lastStop, own, speeds) - age),
     atStop,
     lastStopAt: event ? parseTime(event.DataTime) : null,
     remaining: Math.max(0, target.meters - meters),
