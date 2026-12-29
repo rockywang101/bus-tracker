@@ -222,7 +222,7 @@ function busMeters(position, lastStop, atStop) {
   return Math.min(next.meters, Math.max(lastStop.meters, meters))
 }
 
-// 長路段（國道）中間沒有站，用這台車離開上一站後自己的平均時速最準；剛上路或不在長路段就回傳 null，照舊看路況
+// 長路段（國道）中間沒有站，看這台車離開上一站後自己的平均時速；剛上路或不在長路段就回傳 null，照舊看路況
 function ownSpeed(lastStop, meters, seconds) {
   const covered = meters - lastStop.meters
   if (lastStop.metersToNext < LONG_LEG_METERS || seconds < OWN_SPEED_SECONDS || covered < OWN_SPEED_METERS) return null
@@ -233,7 +233,10 @@ function secondsToTarget(meters, lastStop, own, speeds) {
   if (own === null) return secondsBetween(meters, target.meters, speeds)
   const next = route.stops[route.stops.indexOf(lastStop) + 1]
   const legEnd = Math.min(next.meters, target.meters)
-  return Math.max(0, legEnd - meters) / own + secondsBetween(legEnd, target.meters, speeds)
+  // 這段開了幾成，就信自己的時速幾成：剛上路可能卡在紅燈或匝道，平均時速還不準
+  const trust = Math.min(1, (meters - lastStop.meters) / (next.meters - lastStop.meters))
+  const legSeconds = trust * (Math.max(0, legEnd - meters) / own) + (1 - trust) * secondsBetween(meters, legEnd, speeds)
+  return legSeconds + secondsBetween(legEnd, target.meters, speeds)
 }
 
 function recallEvent(busId, event) {
