@@ -275,7 +275,7 @@ function mainText(bus) {
 function arrivalText(bus) {
   if (bus.parked) return '停很久了，無法估計'
   const clock = new Date(Date.now() + bus.arrivalSeconds * 1000).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false })
-  return bus.arrivalSeconds < 60 ? '不到 1 分鐘到' : `約 ${Math.round(bus.arrivalSeconds / 60)} 分鐘到（${clock}）`
+  return bus.arrivalSeconds < 60 ? '進站中' : `約 ${Math.round(bus.arrivalSeconds / 60)} 分鐘到（${clock}）`
 }
 
 function busClass(bus) {
@@ -387,7 +387,7 @@ function drawList(buses) {
 
 function officialText() {
   if (officialSeconds === null) return '沒有資料'
-  if (officialSeconds >= 0) return officialSeconds < 60 ? '不到 1 分鐘' : `${Math.floor(officialSeconds / 60)} 分鐘`
+  if (officialSeconds >= 0) return officialSeconds < 60 ? '進站中' : `${Math.floor(officialSeconds / 60)} 分鐘`
   const reasons = { '-1': '尚未發車', '-2': '交管不停靠', '-3': '末班車已過', '-4': '今日未營運' }
   return reasons[officialSeconds] ?? '沒有資料'
 }
