@@ -353,7 +353,7 @@ function drawMarkers(buses) {
 function addOfficialTime(arrivalLine) {
   const official = document.createElement('span')
   official.className = 'official-time'
-  official.textContent = `官方 ${officialText()}`
+  official.textContent = `台北等公車 ${officialText()}`
   arrivalLine.append(official)
 }
 
@@ -364,7 +364,7 @@ function drawList(buses) {
   // 官方只給「下一班」的時間，放在最近一台有在跑的車旁邊；沒有車可放（或官方沒給分鐘數）才顯示在最上面
   const nextBus = buses.find((bus) => !bus.parked)
   const besideNextBus = officialSeconds >= 0 && officialSeconds !== null && nextBus && nextBus.lastStop !== target && nextBus.age <= STALE_SECONDS
-  document.getElementById('official').textContent = besideNextBus ? '' : `官方預估：${officialText()}`
+  document.getElementById('official').textContent = besideNextBus ? '' : `台北等公車：${officialText()}`
   for (const bus of buses) {
     const card = document.createElement('button')
     card.type = 'button'
