@@ -1,4 +1,4 @@
-"""重新產生 stops.js（925 往蘆洲的站牌）。站牌有異動時執行：python3 update_stops.py"""
+"""重新產生 stops.js（925 往蘆洲的站牌與站間道路距離）。站牌有異動時執行：python3 update_stops.py"""
 import gzip
 import json
 import pathlib
@@ -17,6 +17,17 @@ def load(name):
     return json.loads(raw.decode("utf-8-sig"))["BusInfo"]
 
 
+def road_meters_between(stops):
+    """相鄰兩站之間沿著道路的公尺數（OpenStreetMap 路網，OSRM 公開服務）"""
+    points = ";".join(f"{stop['longitude']},{stop['latitude']}" for stop in stops)
+    request = urllib.request.Request(
+        f"https://router.project-osrm.org/route/v1/driving/{points}?overview=false",
+        headers={"User-Agent": "bus-tracker"},
+    )
+    legs = json.load(urllib.request.urlopen(request, timeout=60))["routes"][0]["legs"]
+    return [round(leg["distance"]) for leg in legs]
+
+
 routes = [route for route in load("GetRoute") if route["nameZh"] == ROUTE_NAME]
 route_id = str(routes[0]["Id"])
 stops = sorted(
@@ -24,6 +35,7 @@ stops = sorted(
     key=lambda stop: stop["seqNo"],
 )
 target = next(stop for stop in stops if stop["nameZh"] == TARGET_STOP)
+meters_to_next = road_meters_between(stops) + [0]  # 最後一站沒有下一站
 config = {
     "routeName": ROUTE_NAME,
     "routeId": route_id,
@@ -39,8 +51,9 @@ config = {
             "name": stop["nameZh"],
             "lat": float(stop["latitude"]),
             "lon": float(stop["longitude"]),
+            "metersToNext": meters,
         }
-        for stop in stops
+        for stop, meters in zip(stops, meters_to_next)
     ],
 }
 output = pathlib.Path(__file__).with_name("stops.js")
