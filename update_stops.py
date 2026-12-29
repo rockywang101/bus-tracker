@@ -1,13 +1,22 @@
-"""重新產生 stops.js（925 往蘆洲的站牌、站間道路距離與沿路座標）。站牌有異動時執行：python3 update_stops.py"""
+"""重新產生站牌資料（站牌、站間道路距離與沿路座標）。站牌有異動時執行：
+
+    python3 update_stops.py 925    → stops.js
+    python3 update_stops.py 99     → routes/99/stops.js
+"""
 import gzip
 import json
 import pathlib
+import sys
 import urllib.request
 
 BASE_URL = "https://tcgbusfs.blob.core.windows.net/ntpcbus/"
-ROUTE_NAME = "925"
-GO_BACK = "0"  # 0：林口往蘆洲
-TARGET_STOP = "厚德派出所"
+# 路線 → 方向（0：去程、1：返程）、等車的站、輸出檔
+ROUTES = {
+    "925": ("0", "厚德派出所", "stops.js"),  # 林口往蘆洲
+    "99": ("1", "臺北醫院", "routes/99/stops.js"),  # 板橋往新莊
+}
+ROUTE_NAME = sys.argv[1] if len(sys.argv) > 1 else "925"
+GO_BACK, TARGET_STOP, OUTPUT = ROUTES[ROUTE_NAME]
 
 
 def load(name):
@@ -44,7 +53,7 @@ config = {
     # 車輛資料用的是「附屬路線」代碼，一條路線會有好幾個
     "pathIds": sorted({str(route["pathAttributeId"]) for route in routes}),
     "goBack": GO_BACK,
-    "destination": routes[0]["destinationZh"],
+    "destination": routes[0]["destinationZh" if GO_BACK == "0" else "departureZh"],
     "targetStopId": str(target["Id"]),
     "stops": [
         {
@@ -59,6 +68,7 @@ config = {
     ],
     "path": path,
 }
-output = pathlib.Path(__file__).with_name("stops.js")
+output = pathlib.Path(__file__).parent / OUTPUT
+output.parent.mkdir(parents=True, exist_ok=True)
 output.write_text("window.ROUTE = " + json.dumps(config, ensure_ascii=False) + ";\n", encoding="utf-8")
 print(f"{ROUTE_NAME} 往{config['destination']}：{len(stops)} 站，目標 {TARGET_STOP}")
