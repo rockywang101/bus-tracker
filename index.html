@@ -54,9 +54,9 @@
 </div>
 <script src="vendor/leaflet.js"></script>
 <script>
-  // 網址加 ?bus=99 看 99，沒帶或沒有這條路線就看 925
+  // 網址加 ?bus=99 看 99（藍18 就是 ?bus=藍18），沒帶或沒有這條路線就看 925
   {
-    const folders = { 925: '', 99: 'routes/99/' }
+    const folders = { 925: '', 99: 'routes/99/', 805: 'routes/805/', 813: 'routes/813/', 藍18: 'routes/BL18/' }
     const requested = new URLSearchParams(location.search).get('bus')
     const bus = Object.hasOwn(folders, requested) ? requested : '925'
     document.title = `${bus} 到哪了`
