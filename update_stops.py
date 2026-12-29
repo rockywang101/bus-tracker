@@ -1,4 +1,4 @@
-"""重新產生 stops.js（925 往蘆洲的站牌與站間道路距離）。站牌有異動時執行：python3 update_stops.py"""
+"""重新產生 stops.js（925 往蘆洲的站牌、站間道路距離與沿路座標）。站牌有異動時執行：python3 update_stops.py"""
 import gzip
 import json
 import pathlib
@@ -17,15 +17,16 @@ def load(name):
     return json.loads(raw.decode("utf-8-sig"))["BusInfo"]
 
 
-def road_meters_between(stops):
-    """相鄰兩站之間沿著道路的公尺數（OpenStreetMap 路網，OSRM 公開服務）"""
+def load_road(stops):
+    """沿著道路的座標，以及相鄰兩站之間的公尺數（OpenStreetMap 路網，OSRM 公開服務）"""
     points = ";".join(f"{stop['longitude']},{stop['latitude']}" for stop in stops)
     request = urllib.request.Request(
-        f"https://router.project-osrm.org/route/v1/driving/{points}?overview=false",
+        f"https://router.project-osrm.org/route/v1/driving/{points}?overview=full&geometries=geojson",
         headers={"User-Agent": "bus-tracker"},
     )
-    legs = json.load(urllib.request.urlopen(request, timeout=60))["routes"][0]["legs"]
-    return [round(leg["distance"]) for leg in legs]
+    road = json.load(urllib.request.urlopen(request, timeout=60))["routes"][0]
+    path = [[lat, lon] for lon, lat in road["geometry"]["coordinates"]]
+    return path, [round(leg["distance"]) for leg in road["legs"]]
 
 
 routes = [route for route in load("GetRoute") if route["nameZh"] == ROUTE_NAME]
@@ -35,7 +36,8 @@ stops = sorted(
     key=lambda stop: stop["seqNo"],
 )
 target = next(stop for stop in stops if stop["nameZh"] == TARGET_STOP)
-meters_to_next = road_meters_between(stops) + [0]  # 最後一站沒有下一站
+path, meters_to_next = load_road(stops)
+meters_to_next.append(0)  # 最後一站沒有下一站
 config = {
     "routeName": ROUTE_NAME,
     "routeId": route_id,
@@ -55,7 +57,8 @@ config = {
         }
         for stop, meters in zip(stops, meters_to_next)
     ],
+    "path": path,
 }
 output = pathlib.Path(__file__).with_name("stops.js")
-output.write_text("window.ROUTE = " + json.dumps(config, ensure_ascii=False, indent=1) + ";\n", encoding="utf-8")
+output.write_text("window.ROUTE = " + json.dumps(config, ensure_ascii=False) + ";\n", encoding="utf-8")
 print(f"{ROUTE_NAME} 往{config['destination']}：{len(stops)} 站，目標 {TARGET_STOP}")

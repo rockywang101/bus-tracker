@@ -1,14 +1,20 @@
-const BASE_URL = 'https://tcgbusfs.blob.core.windows.net/ntpcbus/'
+const BASE_URL = 'https://tcgbusfs.blob.core.windows.net/ntpcbus/' // 新北市
+const TAIPEI_BASE_URL = 'https://tcgbusfs.blob.core.windows.net/blobbus/'
 const REFRESH_MS = 20000 // 車機約每 20 秒回報一次
 const ESTIMATE_REFRESH_MS = 60000 // 官方預估一分鐘才變一次，檔案又大，不用抓那麼勤
 const STOPPED_METERS = 50 // GPS 會飄，移動不到這個距離就當作沒動
 const STOPPED_SECONDS = 60
 const STALE_SECONDS = 90
-const AVERAGE_WINDOW_MS = 5 * 60 * 1000 // 平均時速看最近 5 分鐘；太短遇到塞車會大幅跳動
-const MIN_AVERAGE_MS = 3 * 60 * 1000 // 至少累積 3 分鐘才推估
-const KEEP_SAMPLES_MS = 15 * 60 * 1000
-const MAX_OFF_ROAD_METERS = 300
-const MIN_SPEED_KMH = 2 // 比這還慢，算出來的時間沒有意義
+const PARKED_MS = 10 * 60 * 1000 // 沒動、也這麼久沒有進離站，就當作在休息或還沒發車
+const LONG_LEG_METERS = 3000 // 國道段本來就很久沒有站，不能這樣判斷
+const CELL_METERS = 500 // 把路線切成一格一格，各自算車速
+const TRAFFIC_WINDOW_MS = 10 * 60 * 1000 // 只看最近 10 分鐘開過的車
+const USUAL_WEIGHT_SECONDS = 120 // 平常車速算作幾秒的紀錄；車越多，即時車速的份量就越重
+const MAX_REPORT_GAP_SECONDS = 130 // 兩次回報隔太久，中間可能繞去別的路
+const MAX_SPEED = 32 // 公尺／秒，超過就是 GPS 跳動
+const SNAPSHOT_SECONDS = 20
+const MAX_OFF_ROAD_METERS = 40
+const MAX_HEADING_DIFFERENCE = 50
 const STOP_LABEL_ZOOM = 15 // 放大到這個程度才顯示所有站名
 const NOT_UPDATED_SECONDS = 60 // 超過這麼久沒更新，上方就變紅
 const REMEMBER_EVENT_MS = 60 * 60 * 1000
@@ -16,8 +22,8 @@ const REMEMBER_EVENT_MS = 60 * 60 * 1000
 const route = window.ROUTE
 const stopById = new Map(route.stops.map((stop) => [stop.id, stop]))
 const target = stopById.get(route.targetStopId)
-const highway = window.HIGHWAY
-const progressSamples = new Map() // 車號 → [{ at, remaining }]，國道段的剩餘里程紀錄
+const lastProbes = new Map() // 車號 → 上次回報在路線上的位置，所有路線的公車都算
+let travels = [] // 最近各公車在這條路上實際開的一小段：{ at, from, to, meters, seconds }
 const anchors = new Map() // 車號 → 這台車目前停留的位置與開始時間，用來判斷有沒有在動
 const rememberedEvents = new Map() // 官方的進、離站紀錄約 10 分鐘沒更新就會消失，國道那段常超過，要自己記住
 const markers = new Map()
@@ -59,8 +65,8 @@ map.on('zoomend', updateStopLabels)
 updateStopLabels()
 document.getElementById('title').textContent = `${route.routeName} 往${route.destination}｜${target.name}`
 
-async function load(name) {
-  const response = await fetch(`${BASE_URL}${name}.gz`, { cache: 'no-store' })
+async function load(name, baseUrl = BASE_URL) {
+  const response = await fetch(`${baseUrl}${name}.gz`, { cache: 'no-store' })
   if (!response.ok) throw new Error(`${name} HTTP ${response.status}`)
   const stream = response.body.pipeThrough(new DecompressionStream('gzip'))
   return new Response(stream).json()
@@ -103,53 +109,115 @@ function guessLastStop(position) {
   return route.stops[distances.findIndex((distance) => distance <= nearest + 300)]
 }
 
-// 沿著道路到目標站還有幾公尺。這一段走了多少用兩站連線的比例估，其餘各段直接加總
-function remainingByStops(position, lastStop, atStop) {
-  const from = route.stops.indexOf(lastStop)
-  const to = route.stops.indexOf(target)
-  if (from >= to) return 0
-  const next = route.stops[from + 1]
-  const ratio = atStop ? 0 : projectToSegment(position, [lastStop.lat, lastStop.lon], [next.lat, next.lon]).ratio
-  return route.stops.slice(from, to).reduce((sum, stop) => sum + stop.metersToNext, 0) - ratio * lastStop.metersToNext
+// ---- 到站時間：看最近 10 分鐘開過同一段路的公車（不分路線）實際多快 ----
+
+const METERS_PER_LAT = 110600
+const METERS_PER_LON = 111320 * Math.cos((target.lat * Math.PI) / 180)
+const segments = [] // 路線切成的小線段，start 是從起點算起的公尺數
+let pathMeters = 0
+for (let index = 0; index < route.path.length - 1; index++) {
+  const [startLat, startLon] = route.path[index]
+  const [endLat, endLon] = route.path[index + 1]
+  const dx = (endLon - startLon) * METERS_PER_LON
+  const dy = (endLat - startLat) * METERS_PER_LAT
+  const length = Math.hypot(dx, dy)
+  if (!length) continue
+  const heading = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360
+  segments.push({ startLat, startLon, dx, dy, length, heading, start: pathMeters })
+  pathMeters += length
 }
 
-// 國道段用實際道路座標算，比較準；車子不在這段路上時回傳 null
-function remainingOnHighway(position) {
+// 每一站在路線上的公尺數
+const legTotal = route.stops.reduce((sum, stop) => sum + stop.metersToNext, 0)
+let travelledLegs = 0
+for (const stop of route.stops) {
+  stop.meters = (travelledLegs * pathMeters) / legTotal
+  travelledLegs += stop.metersToNext
+}
+
+// 平常車速：沒有車剛開過的路段就用這個
+const usualSpeeds = Array.from({ length: Math.floor(pathMeters / CELL_METERS) + 1 }, (_, cell) => {
+  const middle = Math.min((cell + 0.5) * CELL_METERS, pathMeters - 1)
+  const index = route.stops.findLastIndex((stop) => stop.meters <= middle)
+  return (route.stops[index + 1].meters - route.stops[index].meters) / window.LEG_SECONDS[route.stops[index].id]
+})
+
+// 找出位置在路線上的公尺數。heading 用來排除對向車道，以及國道和平面道路交會的地方
+function locate([lat, lon], { heading = null, from = 0, to = Infinity }) {
   let best = null
-  let travelled = 0
-  for (let index = 0; index < highway.path.length - 1; index++) {
-    const { distance, ratio, length } = projectToSegment(position, highway.path[index], highway.path[index + 1])
-    if (!best || distance < best.distance) best = { distance, travelled: travelled + ratio * length }
-    travelled += length
+  for (const segment of segments) {
+    if (segment.start + segment.length < from || segment.start > to) continue
+    if (heading !== null && Math.abs(((heading - segment.heading + 540) % 360) - 180) > MAX_HEADING_DIFFERENCE) continue
+    const x = (lon - segment.startLon) * METERS_PER_LON
+    const y = (lat - segment.startLat) * METERS_PER_LAT
+    const ratio = Math.min(1, Math.max(0, (x * segment.dx + y * segment.dy) / segment.length ** 2))
+    const distance = Math.hypot(x - ratio * segment.dx, y - ratio * segment.dy)
+    if (!best || distance < best.distance) best = { distance, meters: segment.start + ratio * segment.length }
   }
-  return best.distance <= MAX_OFF_ROAD_METERS ? travelled - best.travelled : null
+  return best
 }
-const highwayLength = remainingOnHighway(highway.path[0])
 
-// 過了高公局之後，用最近幾分鐘的平均時速推估多久到。不在這段路上時回傳 null
-function estimateArrival(busId, position, reportedAt, lastStop, event) {
-  if (route.targetStopId !== highway.toStopId || lastStop.id !== highway.fromStopId || event?.CarOnStop === '1') {
-    progressSamples.delete(busId)
-    return null
-  }
-  const remaining = remainingOnHighway(position)
-  if (remaining === null) return null
-  let samples = progressSamples.get(busId)
-  if (!samples) {
-    // 剛打開網頁時還沒有位置紀錄，有離開高公局的時間就拿來當起點，不必等
-    samples = event ? [{ at: parseTime(event.DataTime), remaining: highwayLength }] : []
-    progressSamples.set(busId, samples)
-  }
-  if (!samples.length || reportedAt > samples.at(-1).at) samples.push({ at: reportedAt, remaining })
-  while (reportedAt - samples[0].at > KEEP_SAMPLES_MS) samples.shift()
+const lats = route.path.map(([lat]) => lat)
+const lons = route.path.map(([, lon]) => lon)
+const bounds = { south: Math.min(...lats) - 0.001, north: Math.max(...lats) + 0.001, west: Math.min(...lons) - 0.001, east: Math.max(...lons) + 0.001 }
 
-  const start = samples.findLast((sample) => reportedAt - sample.at >= AVERAGE_WINDOW_MS) ?? samples[0]
-  const elapsed = reportedAt - start.at
-  if (elapsed < MIN_AVERAGE_MS) return { remaining, seconds: null, speed: null }
-  const speed = ((start.remaining - remaining) / elapsed) * 3600 // 公尺/毫秒 → 公里/小時
-  if (speed < MIN_SPEED_KMH) return { remaining, seconds: null, speed }
-  const secondsFromReport = remaining / (speed / 3.6)
-  return { remaining, seconds: Math.max(0, secondsFromReport - (Date.now() - reportedAt) / 1000), speed }
+function collectTraffic(allBuses) {
+  for (const bus of allBuses) {
+    const position = [Number(bus.Latitude), Number(bus.Longitude)]
+    if (position[0] < bounds.south || position[0] > bounds.north || position[1] < bounds.west || position[1] > bounds.east) continue
+    const at = parseTime(bus.DataTime)
+    const last = lastProbes.get(bus.BusID)
+    if (last && at <= last.at) continue
+    const located = locate(position, { heading: Number(bus.Azimuth) })
+    if (!located || located.distance > MAX_OFF_ROAD_METERS) {
+      lastProbes.delete(bus.BusID)
+      continue
+    }
+    const { meters } = located
+    lastProbes.set(bus.BusID, { at, meters })
+    const seconds = last ? (at - last.at) / 1000 : Infinity
+    if (seconds > MAX_REPORT_GAP_SECONDS) {
+      // 第一次看到這台車，還不知道它開了多遠，先用車速表的數字
+      travels.push({ at, from: meters, to: meters, meters: (Number(bus.Speed) / 3.6) * SNAPSHOT_SECONDS, seconds: SNAPSHOT_SECONDS })
+      continue
+    }
+    const moved = meters - last.meters
+    if (moved < -30 || moved > seconds * MAX_SPEED) continue
+    travels.push({ at, from: last.meters, to: Math.max(last.meters, meters), meters: Math.max(0, moved), seconds })
+  }
+  travels = travels.filter((travel) => Date.now() - travel.at <= TRAFFIC_WINDOW_MS)
+}
+
+function currentSpeeds() {
+  const cells = usualSpeeds.map((speed) => ({ meters: speed * USUAL_WEIGHT_SECONDS, seconds: USUAL_WEIGHT_SECONDS }))
+  for (const travel of travels) {
+    const first = Math.floor(travel.from / CELL_METERS)
+    const last = Math.min(cells.length - 1, Math.floor(travel.to / CELL_METERS))
+    const span = travel.to - travel.from
+    for (let cell = first; cell <= last; cell++) {
+      const overlap = Math.min(travel.to, (cell + 1) * CELL_METERS) - Math.max(travel.from, cell * CELL_METERS)
+      const share = span < 1 ? 1 : overlap / span
+      cells[cell].meters += travel.meters * share
+      cells[cell].seconds += travel.seconds * share
+    }
+  }
+  return cells.map((cell) => Math.max(0.7, cell.meters / cell.seconds))
+}
+
+function secondsBetween(from, to, speeds) {
+  let seconds = 0
+  for (let cell = Math.floor(from / CELL_METERS); cell * CELL_METERS < to; cell++) {
+    seconds += (Math.min(to, (cell + 1) * CELL_METERS) - Math.max(from, cell * CELL_METERS)) / speeds[cell]
+  }
+  return seconds
+}
+
+// 車子在路線上的公尺數。只在上一站和下一站之間找，路線繞回附近時才不會認錯
+function busMeters(position, lastStop, atStop) {
+  const next = route.stops[route.stops.indexOf(lastStop) + 1]
+  if (atStop || !next) return lastStop.meters
+  const { meters } = locate(position, { from: lastStop.meters, to: next.meters })
+  return Math.min(next.meters, Math.max(lastStop.meters, meters))
 }
 
 function recallEvent(busId, event) {
@@ -161,25 +229,31 @@ function recallEvent(busId, event) {
   return remembered && Date.now() - parseTime(remembered.DataTime) < REMEMBER_EVENT_MS ? remembered : undefined
 }
 
-function describe(bus, latestEvent) {
+function describe(bus, latestEvent, speeds) {
   const event = recallEvent(bus.BusID, latestEvent)
   const position = [Number(bus.Latitude), Number(bus.Longitude)]
   const reportedAt = parseTime(bus.DataTime)
   const lastStop = event ? stopById.get(String(event.StopID)) : guessLastStop(position)
-  const arrival = estimateArrival(bus.BusID, position, reportedAt, lastStop, event)
+  const atStop = event?.CarOnStop === '1'
+  const meters = busMeters(position, lastStop, atStop)
+  const age = (Date.now() - reportedAt) / 1000
+  const stopped = stoppedSeconds(bus.BusID, position, reportedAt)
+  const noStopEventMs = event ? reportedAt - parseTime(event.DataTime) : Infinity // 官方約 10 分鐘後就刪掉紀錄
   return {
     id: bus.BusID,
     position,
     speed: Number(bus.Speed),
     lastStop,
     guessed: !event,
-    arrival,
-    atStop: event?.CarOnStop === '1',
+    arrivalSeconds: Math.max(0, secondsBetween(meters, target.meters, speeds) - age),
+    atStop,
     lastStopAt: event ? parseTime(event.DataTime) : null,
-    remaining: arrival?.remaining ?? remainingByStops(position, lastStop, event?.CarOnStop === '1'),
+    remaining: Math.max(0, target.meters - meters),
     reportedAt,
-    age: (Date.now() - reportedAt) / 1000,
-    stopped: stoppedSeconds(bus.BusID, position, reportedAt),
+    age,
+    stopped,
+    parked: stopped * 1000 >= PARKED_MS
+      || (Number(bus.Speed) === 0 && noStopEventMs >= PARKED_MS && lastStop.metersToNext < LONG_LEG_METERS),
     // 到了目標站但還沒離開，仍算搭得到
     passed: lastStop.seq > target.seq || (lastStop === target && event?.CarOnStop !== '1'),
   }
@@ -198,15 +272,16 @@ function mainText(bus) {
   return stopsLeft === 1 ? `下一站就是｜${distance}` : `還有 ${stopsLeft} 站｜${distance}`
 }
 
-function arrivalText({ seconds, speed }) {
-  if (speed === null) return '推估計算中，約需 3 分鐘'
-  if (seconds === null) return '推估：車子幾乎沒動，算不出來'
-  return seconds < 60 ? '推估不到 1 分鐘到' : `推估約 ${Math.round(seconds / 60)} 分鐘到`
+function arrivalText(bus) {
+  if (bus.parked) return '停很久了，無法估計'
+  const clock = new Date(Date.now() + bus.arrivalSeconds * 1000).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false })
+  return bus.arrivalSeconds < 60 ? '不到 1 分鐘到' : `約 ${Math.round(bus.arrivalSeconds / 60)} 分鐘到（${clock}）`
 }
 
 function busClass(bus) {
   if (bus.passed) return 'passed'
   if (bus.age > STALE_SECONDS) return 'stale'
+  if (bus.parked) return 'parked'
   return bus.stopped >= STOPPED_SECONDS ? 'stopped' : ''
 }
 
@@ -284,13 +359,11 @@ function drawList(buses) {
     card.type = 'button'
     card.className = `bus ${busClass(bus)}`
     addLine(card, 'main', mainText(bus))
-    if (bus.arrival && bus.age <= STALE_SECONDS) {
-      addLine(card, 'arrival', arrivalText(bus.arrival))
-      if (bus.arrival.speed !== null) addLine(card, 'detail', `最近平均時速 ${Math.max(0, Math.round(bus.arrival.speed))}`)
-    }
+    if (bus.lastStop !== target && bus.age <= STALE_SECONDS) addLine(card, 'arrival', arrivalText(bus))
     addLine(card, 'detail', `${bus.id}｜${lastStopText(bus)}`)
     addReportLine(card, 'detail', bus)
     if (bus.age > STALE_SECONDS) addLine(card, 'warning', '太久沒回報，位置可能不準')
+    else if (bus.parked) addLine(card, 'warning', '超過 10 分鐘沒動或沒進站，可能在休息或還沒發車')
     else if (bus.stopped >= STOPPED_SECONDS) addLine(card, 'warning', `已經 ${minutesText(bus.stopped)}沒有移動`)
     card.addEventListener('click', () => {
       map.setView(bus.position, 15)
@@ -310,24 +383,27 @@ function officialText() {
 async function refresh() {
   try {
     const needEstimate = Date.now() - estimateFetchedAt >= ESTIMATE_REFRESH_MS
-    const [busData, busEvents, estimates] = await Promise.all([
+    const [busData, busEvents, estimates, taipeiBusData] = await Promise.all([
       load('GetBusData'),
       load('GetBusEvent'),
       needEstimate ? load('GetEstimateTime') : null,
+      load('GetBusData', TAIPEI_BASE_URL).catch(() => null), // 只用來看路況，抓不到也不影響
     ])
     if (estimates) {
       const row = estimates.BusInfo.find((item) => String(item.StopID) === target.id && String(item.RouteID) === route.routeId)
       officialSeconds = row && row.EstimateTime !== null && row.EstimateTime !== '' ? Number(row.EstimateTime) : null
       estimateFetchedAt = Date.now()
     }
+    collectTraffic([...busData.BusInfo, ...(taipeiBusData?.BusInfo ?? [])])
+    const speeds = currentSpeeds()
     const isOurs = (item) => route.pathIds.includes(String(item.RouteID)) && item.GoBack === route.goBack
     const eventByBus = new Map(busEvents.BusInfo.filter(isOurs).map((event) => [event.BusID, event]))
     const buses = busData.BusInfo
       .filter((bus) => isOurs(bus) && bus.DutyStatus !== '2') // 2：已收班
-      .map((bus) => describe(bus, eventByBus.get(bus.BusID)))
+      .map((bus) => describe(bus, eventByBus.get(bus.BusID), speeds))
     const coming = buses
       .filter((bus) => !bus.passed)
-      .sort((a, b) => a.remaining - b.remaining)
+      .sort((a, b) => a.parked - b.parked || a.remaining - b.remaining)
     drawMarkers(buses)
     drawList(coming)
     document.getElementById('official').textContent = officialText()
