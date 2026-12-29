@@ -350,16 +350,28 @@ function drawMarkers(buses) {
   }
 }
 
+function addOfficialTime(arrivalLine) {
+  const official = document.createElement('span')
+  official.className = 'official-time'
+  official.textContent = `官方 ${officialText()}`
+  arrivalLine.append(official)
+}
+
 function drawList(buses) {
   const list = document.getElementById('buses')
   list.replaceChildren()
   if (!buses.length) addLine(list, 'official', '目前沒有還沒到站的車')
+  // 官方只給「下一班」的時間，放在最近一台有在跑的車旁邊；沒有車可放（或官方沒給分鐘數）才顯示在最上面
+  const nextBus = buses.find((bus) => !bus.parked)
+  const besideNextBus = officialSeconds >= 0 && officialSeconds !== null && nextBus && nextBus.lastStop !== target && nextBus.age <= STALE_SECONDS
+  document.getElementById('official').textContent = besideNextBus ? '' : `官方預估：${officialText()}`
   for (const bus of buses) {
     const card = document.createElement('button')
     card.type = 'button'
     card.className = `bus ${busClass(bus)}`
     addLine(card, 'main', mainText(bus))
     if (bus.lastStop !== target && bus.age <= STALE_SECONDS) addLine(card, 'arrival', arrivalText(bus))
+    if (besideNextBus && bus === nextBus) addOfficialTime(card.lastChild)
     addLine(card, 'detail', `${bus.id}｜${lastStopText(bus)}`)
     addReportLine(card, 'detail', bus)
     if (bus.age > STALE_SECONDS) addLine(card, 'warning', '太久沒回報，位置可能不準')
@@ -374,10 +386,10 @@ function drawList(buses) {
 }
 
 function officialText() {
-  if (officialSeconds === null) return '官方預估：沒有資料'
-  if (officialSeconds >= 0) return `官方預估：${officialSeconds < 60 ? '不到 1 分鐘' : `${Math.floor(officialSeconds / 60)} 分鐘`}（僅供對照）`
+  if (officialSeconds === null) return '沒有資料'
+  if (officialSeconds >= 0) return officialSeconds < 60 ? '不到 1 分鐘' : `${Math.floor(officialSeconds / 60)} 分鐘`
   const reasons = { '-1': '尚未發車', '-2': '交管不停靠', '-3': '末班車已過', '-4': '今日未營運' }
-  return `官方預估：${reasons[officialSeconds] ?? '沒有資料'}`
+  return reasons[officialSeconds] ?? '沒有資料'
 }
 
 async function refresh() {
@@ -406,7 +418,6 @@ async function refresh() {
       .sort((a, b) => a.parked - b.parked || a.remaining - b.remaining)
     drawMarkers(buses)
     drawList(coming)
-    document.getElementById('official').textContent = officialText()
     if (updatedAt === null && coming.length) {
       map.fitBounds([[target.lat, target.lon], coming[0].position], { padding: [50, 50], maxZoom: 15 })
     }
