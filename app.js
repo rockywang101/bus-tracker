@@ -441,7 +441,7 @@ async function refresh() {
       .map((bus) => describe(bus, eventByBus.get(bus.BusID), speeds))
     const coming = buses
       .filter((bus) => !bus.passed)
-      .sort((a, b) => a.parked - b.parked || a.remaining - b.remaining)
+      .sort((a, b) => a.remaining - b.remaining)
     drawMarkers(buses)
     drawList(coming)
     if (updatedAt === null && coming.length) {
